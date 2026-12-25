@@ -873,16 +873,6 @@ mod tests {
     const S: Spot = Spot { x: 1300.0, y: 1400.0, w: 60.0 };
 
     #[test]
-    fn animation_retention() {
-        assert!(!release_due(0, Duration::MAX));
-        assert!(release_due(u32::MAX, Duration::ZERO));
-        for (mode, secs) in [(1, 4), (2, 30), (3, 60), (4, 300)] {
-            assert!(!release_due(mode, Duration::from_secs(secs - 1)));
-            assert!(release_due(mode, Duration::from_secs(secs)));
-        }
-    }
-
-    #[test]
     fn genie_ends_match() {
         for i in 0..=10 {
             let v = i as f32 / 10.0;
@@ -912,6 +902,16 @@ mod tests {
             for k in 0..=20 { for v in [-0.01, 0.0, 0.5, 1.0, 1.01] { let p = genie(W, Spot { y, ..S }, k as f32 / 20.0, 0.3, v); assert!(p.0.is_finite() && p.1.is_finite()); } }
         }
     }
+    #[test]
+    fn animation_retention() {
+        assert!(!release_due(0, Duration::MAX));
+        assert!(release_due(u32::MAX, Duration::ZERO));
+        for (mode, secs) in [(1, 4), (2, 30), (3, 60), (4, 300)] {
+            assert!(!release_due(mode, Duration::from_secs(secs - 1)));
+            assert!(release_due(mode, Duration::from_secs(secs)));
+        }
+    }
+
     #[test]
     fn jelly_settles() {
         let mut j = Jelly::new(W, (0.5, 0.02));

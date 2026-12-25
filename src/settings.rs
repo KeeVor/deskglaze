@@ -134,6 +134,10 @@ impl Rows<'_> {
         let Some((v, lo, hi)) = self.o.num(k) else { return };
         let v = *v;
         self.slide_at(t, (v - lo) / (hi - lo), &show(v), Act::Slide(k));
+        // 让保留时间跟随动画快慢，即使上游移动了这一组设置。
+        if k == "speed" {
+            self.pick(t!("set.fx_keep"), "fx_keep", &[t!("fx.always"), t!("fx.4s"), t!("fx.30s"), t!("fx.1m"), t!("fx.5m")]);
+        }
     }
     /// 右侧分段选择
     fn seg(&mut self, t: &str, x: f32, opts: &[&str], cur: Option<usize>, a: impl Fn(usize) -> Act) {
@@ -750,7 +754,6 @@ impl App {
         r.head(t!("set.anim"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
-        r.pick(t!("set.fx_keep"), "fx_keep", &[t!("fx.always"), t!("fx.4s"), t!("fx.30s"), t!("fx.1m"), t!("fx.5m")]);
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
         self.sec_screens(r);
         r.head(t!("set.hot"));
