@@ -104,8 +104,20 @@ fn active_icon(i: &Icon, alive: bool) -> bool {
         && (!i.hidden || i.blink.is_some_and(|(t, _)| t.elapsed().as_secs() < 5))
         && !i.exe.to_ascii_lowercase().ends_with("\\explorer.exe")
 }
+/// 回调窗口可以隐藏，但不能已经销毁或被别的进程复用。
+fn owner_alive(i: &Icon) -> bool {
+    let h = HWND(i.hwnd as _);
+    let pid = crate::taskbar::pid_of(h);
+    if pid == 0 { return unsafe { IsWindow(Some(h)) }.as_bool(); }
+    i.seat.pid == 0 || i.seat.pid == pid
+}
+fn prune_stale(icons: &mut Vec<Icon>) -> bool {
+    let before = icons.len();
+    icons.retain(owner_alive);
+    icons.len() != before
+}
 fn active(i: &Icon) -> bool {
-    active_icon(i, unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool())
+    active_icon(i, owner_alive(i))
 }
 /// 当前存活的托盘图标 (exe, aumid)，供 Dock 同步缩进托盘的应用状态
 pub fn live_entries() -> Vec<(String, String)> {
@@ -396,7 +408,7 @@ fn record(d: &TrayData) -> bool {
     let uid = n.uid;
     let same = move |i: &Icon| match guid { Some(g) => i.guid == Some(g), None => i.hwnd == hwnd && i.uid == uid };
     // 查进程和注册表较慢，不能占着锁
-    let fresh = d.msg < 2 && !ICONS.lock().unwrap().iter().any(same);
+    let fresh = d.msg < 2 && !ICONS.lock().unwrap().iter().any(|i| same(i) && owner_alive(i));
     let mut new = Icon { hwnd, uid, guid, ..Default::default() };
     if fresh {
         let pid = crate::taskbar::pid_of(HWND(hwnd as _));
@@ -411,6 +423,8 @@ fn record(d: &TrayData) -> bool {
     let mut l = ICONS.lock().unwrap();
     match d.msg {
         0 | 1 => {
+            // 扫描前已有新进程用同一窗口编号和图标编号登记，不能沿用旧进程的回调和座位。
+            if fresh { l.retain(|i| !same(i) || owner_alive(i)); }
             let k = l.iter().position(same).unwrap_or_else(|| {
                 // 没打招呼就退出的先清掉，座位才空得出来
                 l.retain(live);
@@ -537,6 +551,11 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_TIMER => {
             raise();
             let b = BOOST.load(Ordering::Relaxed);
+            // 应用退出时可能漏掉删除通知。复用宿主定时器，快速复位期间只在最后一拍检查。
+            if b <= 1 && prune_stale(&mut ICONS.lock().unwrap()) {
+                SEATED.store(true, Ordering::Relaxed);
+                tell_ui(crate::NOTE_TRAY);
+            }
             if b > 0 {
                 BOOST.store(b - 1, Ordering::Relaxed);
                 if b == 1 {
@@ -610,11 +629,13 @@ fn msgs(btn: u8, p: Phase, version: u32) -> Vec<u32> {
 }
 /// 把点击交给应用，协议与系统任务栏一致。btn：0 左键 1 右键 2 中键
 pub fn click(i: &Icon, btn: u8, p: Phase, x: i32, y: i32) {
+    if !owner_alive(i) { return; }
     unsafe { let _ = AllowSetForegroundWindow(crate::taskbar::pid_of(HWND(i.hwnd as _))); }
     tell(i, &msgs(btn, p, i.version), x, y);
 }
 /// 鼠标在图标上：移动、停留、离开。新消息浮窗靠它弹出和收起
 pub fn hover(i: &Icon, k: Hover, x: i32, y: i32) {
+    if !owner_alive(i) { return; }
     match k {
         Hover::Move => tell(i, &[WM_MOUSEMOVE], x, y),
         Hover::Stay if i.version >= 4 => tell(i, &[WM_USER + 6], x, y),
@@ -715,6 +736,25 @@ mod tests {
         assert_eq!(now(), (Some(0), 1));
         unsafe { let _ = DestroyWindow(h); }
         ICONS.lock().unwrap().retain(|i| i.uid != 78);
+    }
+    #[test]
+    fn tray_owner_cleanup_without_delete() {
+        // 真实的隐藏消息窗口，销毁后不再发送任何托盘消息。
+        let h = unsafe {
+            CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+        }.unwrap();
+        let icon = |uid, pid| Icon {
+            hwnd: h.0 as isize, uid, seat: Seat { pid, ..Default::default() }, ..Default::default()
+        };
+        let pid = std::process::id();
+        let mut icons = vec![icon(1, pid), icon(2, pid), icon(3, 0), icon(4, pid + 1)];
+        assert!(prune_stale(&mut icons));
+        assert_eq!(icons.iter().map(|i| i.uid).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(!prune_stale(&mut icons));
+        unsafe { DestroyWindow(h).unwrap(); }
+        assert!(prune_stale(&mut icons));
+        assert!(icons.is_empty());
+        assert!(!prune_stale(&mut icons));
     }
     #[test]
     fn clicks() {
