@@ -1,3 +1,7 @@
+> **[KeeVor 定制版下载](https://github.com/KeeVor/deskglaze/releases/latest)** · [定制说明与同步维护](CUSTOM.md) · [自动构建](https://github.com/KeeVor/deskglaze/actions/workflows/stable.yml)
+>
+> 窗口动画资源默认常驻，也可在设置中选择空闲 4 秒、30 秒、1 分钟或 5 分钟后释放。此分支跟随上游正式版，应用从 KeeVor/deskglaze 获取更新。以下是原项目介绍。
+
 <div align="center">
 
 <img src="assets/banner.svg" alt="DeskGlaze 琉璃桌面" width="100%">
@@ -67,7 +71,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | 🛡️ 控制管理员窗口 | 默认开启，首次启动会弹出一次 UAC；点「否」则自动关闭，之后可在 设置 → 系统 中重新打开 |
 | 🔁 开机自启 | 设置中打开「登录时自动启动」（默认关闭） |
 
-到 [Releases](https://github.com/perfree/deskglaze/releases/latest) 下载 `DeskGlaze-…-x64.zip`（ARM 处理器的电脑选 `arm64`），**整个解压**后运行。程序没有代码签名，首次运行时 Windows 可能会提醒，点「更多信息 → 仍要运行」。也可以[自行构建](#-构建)。
+到 [Releases](https://github.com/KeeVor/deskglaze/releases/latest) 下载 `DeskGlaze-…-x64.zip`（ARM 处理器的电脑选 `arm64`），**整个解压**后运行。程序没有代码签名，首次运行时 Windows 可能会提醒，点「更多信息 → 仍要运行」。也可以[自行构建](#-构建)。
 
 ## 🧩 插件
 
@@ -116,7 +120,7 @@ menu=任务管理器 | open=taskmgr.exe
 需要 Windows 11 和 [Rust](https://rustup.rs/)。
 
 ```sh
-git clone https://github.com/perfree/deskglaze.git
+git clone https://github.com/KeeVor/deskglaze.git
 cd deskglaze
 cargo test
 cargo build --release

@@ -1,3 +1,7 @@
+> **[Download the KeeVor build](https://github.com/KeeVor/deskglaze/releases/latest)** · [Maintenance notes in Chinese](CUSTOM.md) · [Builds](https://github.com/KeeVor/deskglaze/actions/workflows/stable.yml)
+>
+> This fork keeps window animation resources ready after first use by default. Choose a timeout in Settings to release them after 4 seconds, 30 seconds, 1 minute or 5 minutes. Updates come from KeeVor/deskglaze and follow upstream stable releases.
+
 <div align="center">
 
 <img src="assets/banner.svg" alt="DeskGlaze" width="100%">
@@ -70,7 +74,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | 🛡️ Control administrator windows | On by default, with one UAC prompt at first launch. Choosing No turns it off; turn it back on in Settings → System |
 | 🔁 Start at login | Turn on “Start when I sign in” in Settings → System (off by default) |
 
-Download `DeskGlaze-…-x64.zip` (`arm64` for PCs with an ARM processor) from [Releases](https://github.com/perfree/deskglaze/releases/latest) and **extract the whole folder** before running it. The program is not code-signed, so Windows may warn on first launch; choose More info → Run anyway. You can also [build it yourself](#-building).
+Download `DeskGlaze-…-x64.zip` (`arm64` for PCs with an ARM processor) from [Releases](https://github.com/KeeVor/deskglaze/releases/latest) and **extract the whole folder** before running it. The program is not code-signed, so Windows may warn on first launch; choose More info → Run anyway. You can also [build it yourself](#-building).
 
 ## 🧩 Plugins
 
@@ -119,7 +123,7 @@ Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
 Requires Windows 11 and [Rust](https://rustup.rs/).
 
 ```sh
-git clone https://github.com/perfree/deskglaze.git
+git clone https://github.com/KeeVor/deskglaze.git
 cd deskglaze
 cargo test
 cargo build --release
