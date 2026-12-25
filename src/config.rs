@@ -84,6 +84,7 @@ opts! {
         edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0;
     }
     pick {
+        fx_keep = 0, 5;
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 4;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
@@ -456,6 +457,14 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fx_keep_roundtrip() {
+        assert_eq!(Config::parse("").fx_keep, 0);
+        for n in 0..5 {
+            let c = Config::parse(&format!("fx_keep={n}"));
+            assert_eq!(Config::parse(&c.text()).fx_keep, n);
+        }
+    }
     #[test]
     fn old_config() {
         let c = Config::parse("icon=28\nmagnify=1\nglass=1\nseconds=1\npin=文件资源管理器|C:\\Windows\\explorer.exe\n");

@@ -1,7 +1,7 @@
 //! 窗口动画：神奇效果（打开、关闭、最小化、还原）与拖动晃动。
 //! 不注入别的进程：用系统的窗口捕获取得画面，在鼠标穿透的覆盖层上做网格变形。
 //! 动画期间真窗口临时变透明并打上标记，任何异常退出后都由 rescue() 恢复。
-//! 独立线程；显卡资源只在需要时创建，空闲几秒后全部释放。
+//! 独立线程；显卡资源只在需要时创建，空闲后按设置保留或释放。
 use crate::config::log;
 use crate::tasks::{self, hw};
 use std::cell::Cell;
@@ -228,6 +228,16 @@ pub fn on_buttons(h: HWND) -> bool {
 }
 /// 动画速度（百分比）
 pub static SPEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// 只保留绘制设备与覆盖层。两种动画都关闭时，下一次空闲检查即释放。
+static RETENTION: AtomicU32 = AtomicU32::new(0);
+pub fn set_retention(choice: u8, enabled: bool) {
+    RETENTION.store(if enabled { choice as u32 } else { u32::MAX }, Ordering::Relaxed);
+}
+fn release_due(choice: u32, idle: Duration) -> bool {
+    let secs = match choice { 0 => return false, 1 => 4, 2 => 30, 3 => 60, 4 => 300, _ => return true };
+    idle >= Duration::from_secs(secs)
+}
 /// 自绘的菜单、提示一类：置顶、工具窗口、不能激活，或者没有最小化按钮
 pub fn menuish(h: HWND) -> bool {
     let (ex, st) = (style(h) as u32, unsafe { GetWindowLongW(h, GWL_STYLE) } as u32);
@@ -441,7 +451,7 @@ impl Gpu {
             let (dev, ctx) = (dev.ok_or_else(none)?, ctx.ok_or_else(none)?);
             let dxgi: IDXGIDevice = dev.cast()?;
             let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-            // 着色器只编译一次：空闲几秒就会释放显卡资源，下次动画重建时不必再编译
+            // 着色器只编译一次：空闲时可能释放显卡资源，下次动画重建时不必再编译
             static CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
             let (v, p) = match CODE.get() { Some(c) => c, None => { let c = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?); CODE.get_or_init(|| c) } };
             let (mut vs, mut ps, mut il, mut sm, mut bl) = (None, None, None, None, None);
@@ -547,6 +557,8 @@ impl Gpu {
         self.up.set(true);
     }
     fn hide(&self) {
+        // 解绑窗口纹理，避免常驻的设备保留最后一次捕获的画面。
+        unsafe { self.ctx.PSSetShaderResources(0, Some(&[None])); }
         if !self.up.replace(false) { return; }
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW);
@@ -673,7 +685,7 @@ fn run(rx: Receiver<Cmd>) {
             // 覆盖层还在时要继续处理窗口消息，否则会拖慢系统广播
             None if f.gpu.is_some() => match f.rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(c) => c,
-                Err(RecvTimeoutError::Timeout) => { pump(); if idle.elapsed() > Duration::from_secs(4) { f.gpu = None; } continue; }
+                Err(RecvTimeoutError::Timeout) => { pump(); if release_due(RETENTION.load(Ordering::Relaxed), idle.elapsed()) { f.gpu = None; } continue; }
                 Err(_) => return,
             },
             None => match f.rx.recv() { Ok(c) => c, Err(_) => return },
@@ -859,6 +871,16 @@ mod tests {
     use super::*;
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
     const S: Spot = Spot { x: 1300.0, y: 1400.0, w: 60.0 };
+
+    #[test]
+    fn animation_retention() {
+        assert!(!release_due(0, Duration::MAX));
+        assert!(release_due(u32::MAX, Duration::ZERO));
+        for (mode, secs) in [(1, 4), (2, 30), (3, 60), (4, 300)] {
+            assert!(!release_due(mode, Duration::from_secs(secs - 1)));
+            assert!(release_due(mode, Duration::from_secs(secs)));
+        }
+    }
 
     #[test]
     fn genie_ends_match() {

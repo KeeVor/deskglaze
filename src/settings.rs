@@ -750,6 +750,7 @@ impl App {
         r.head(t!("set.anim"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
+        r.pick(t!("set.fx_keep"), "fx_keep", &[t!("fx.always"), t!("fx.4s"), t!("fx.30s"), t!("fx.1m"), t!("fx.5m")]);
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
         self.sec_screens(r);
         r.head(t!("set.hot"));
