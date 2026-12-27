@@ -104,18 +104,91 @@ pub fn hide() {
     if st & AUTOHIDE == 0 {
         abm(ABM_SETSTATE, main, st | AUTOHIDE);
     }
+    HIDDEN.set(true);
+    hide_windows(main);
+}
+
+fn hide_windows(main: HWND) {
     for b in bars() {
         veil(b);
-        unsafe { let _ = ShowWindowAsync(b, SW_HIDE); }
+        if unsafe { IsWindowVisible(b) }.as_bool() { unsafe { let _ = ShowWindowAsync(b, SW_HIDE); } }
     }
-    HIDDEN.set(true);
     watch(main);
 }
 
 pub fn keep_hidden() {
-    if HIDDEN.get() && bars().iter().any(|b| unsafe { IsWindowVisible(*b) }.as_bool()) {
-        hide();
+    if !HIDDEN.get() { return; }
+    if let Some(main) = explorer_tray() { hide_windows(main); }
+}
+
+// 部分双屏系统会撤销 ABM_SETSTATE。只释放与隐藏任务栏完全吻合的一条，不覆盖其他 AppBar。
+const WORK: PCWSTR = w!("DeskGlaze.WorkArea");
+const EDGES: [u32; 4] = [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM];
+/// 矩形某条边的坐标
+fn side(r: RECT, e: u32) -> i32 { match e { ABE_LEFT => r.left, ABE_TOP => r.top, ABE_RIGHT => r.right, _ => r.bottom } }
+fn with_side(mut r: RECT, e: u32, v: i32) -> RECT {
+    *match e { ABE_LEFT => &mut r.left, ABE_TOP => &mut r.top, ABE_RIGHT => &mut r.right, _ => &mut r.bottom } = v;
+    r
+}
+/// 停在 e 边的任务栏朝屏幕里面的那条边
+fn inner(bar: RECT, e: u32) -> i32 { side(bar, (e + 2) % 4) }
+/// e 边的空白正好是停在那里的任务栏。两头可以让开别的占位（如顶栏）
+fn strip(screen: RECT, work: RECT, bar: RECT, e: u32) -> bool {
+    side(work, e) != side(screen, e) && side(bar, e) == side(screen, e) && inner(bar, e) == side(work, e)
+        && [(e + 1) % 4, (e + 3) % 4].into_iter().all(|p| [side(screen, p), side(work, p)].contains(&side(bar, p)))
+}
+
+fn set_work(mut work: RECT) -> bool {
+    // 不写用户配置，不广播给 Explorer，否则它会立即把占位改回去。
+    unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut work as *mut _ as _), Default::default()) }.is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct WorkArea { screen: RECT, work: RECT, bar: RECT }
+
+fn work_area(b: HWND) -> Option<WorkArea> {
+    use windows::Win32::Graphics::Gdi::*;
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut bar = RECT::default();
+    unsafe {
+        GetWindowRect(b, &mut bar).ok()?;
+        if !GetMonitorInfoW(MonitorFromWindow(b, MONITOR_DEFAULTTONULL), &mut info).as_bool() { return None; }
     }
+    Some(WorkArea { screen: info.rcMonitor, work: info.rcWork, bar })
+}
+
+// SPI_SETWORKAREA 写入整个矩形。写前重读，其他 AppBar 已改变任一边就留待下次核对。
+fn change_side(expected: WorkArea, current: Option<WorkArea>, e: u32, to: i32, write: impl FnOnce(RECT) -> bool) -> bool {
+    current == Some(expected) && write(with_side(expected.work, e, to))
+}
+
+/// 释放藏起来的任务栏在 e 边留下的空白（ABE_*）
+pub(crate) fn free_side(screen: RECT, work: RECT, e: u32) {
+    if !HIDDEN.get() { return; }
+    for b in bars() {
+        let mut bar = RECT::default();
+        unsafe {
+            if IsWindowVisible(b).as_bool() || GetWindowRect(b, &mut bar).is_err() || !strip(screen, work, bar, e) { continue; }
+            // 本次未写入时，只撤销本次新建的标记，不能丢掉之前的恢复责任。
+            let marked = !GetPropW(b, WORK).0.is_null();
+            if !marked && SetPropW(b, WORK, Some(HANDLE(1 as _))).is_err() { return; }
+            let expected = WorkArea { screen, work, bar };
+            if (IsWindowVisible(b).as_bool() || !change_side(expected, work_area(b), e, side(screen, e), set_work)) && !marked {
+                let _ = RemovePropW(b, WORK);
+            }
+        }
+        break;
+    }
+}
+
+fn restore_work(b: HWND, mut read: impl FnMut(HWND) -> Option<WorkArea>, write: impl FnOnce(RECT) -> bool) -> bool {
+    if unsafe { GetPropW(b, WORK) }.0.is_null() { return true; }
+    let Some(area) = read(b) else { return false };
+    let WorkArea { screen, work, bar } = area;
+    let freed = EDGES.into_iter().find(|&e| side(work, e) == side(screen, e) && strip(screen, with_side(work, e, inner(bar, e)), bar, e));
+    if let Some(e) = freed { if !change_side(area, read(b), e, inner(bar, e), write) { return false; } }
+    // 已写回或 Explorer 已重新布局，不再需要恢复这条边。
+    unsafe { RemovePropW(b, WORK) }.is_ok()
 }
 
 /// 恢复任务栏。可在任何进程中调用；没有状态文件时只在 force 下动作，且只显示出来：
@@ -128,7 +201,11 @@ pub fn restore(force: bool) {
     if h != 0 {
         unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(h as _)); }
     }
-    for b in bars() { unveil(b); }
+    let mut restored = true;
+    for b in bars() {
+        restored &= restore_work(b, work_area, set_work);
+        unveil(b);
+    }
     let saved = std::fs::read_to_string(state_file()).ok().and_then(|s| s.trim().parse::<isize>().ok());
     if saved.is_none() && !force { return; }
     let Some(main) = explorer_tray() else { return };
@@ -141,7 +218,8 @@ pub fn restore(force: bool) {
             let _ = ShowWindowAsync(b, SW_SHOWNA);
         }
     }
-    let _ = std::fs::remove_file(state_file());
+    // 任一屏失败都保留状态文件，让守护进程重试；不影响其他屏和任务栏本身的恢复。
+    if restored { let _ = std::fs::remove_file(state_file()); }
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
@@ -281,6 +359,79 @@ impl AppBar {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn only_hidden_taskbar_strip() {
+        for screen in [RECT { left: -1920, top: 0, right: 0, bottom: 1080 }, RECT { left: 0, top: 0, right: 2560, bottom: 1440 }] {
+            let work = RECT { top: 30, bottom: screen.bottom - 48, ..screen };
+            let bar = RECT { top: work.bottom, ..screen };
+            let bottom = |work, bar| strip(screen, work, bar, ABE_BOTTOM);
+            assert!(bottom(work, bar));
+            assert!(!bottom(RECT { bottom: work.bottom - 20, ..work }, bar));
+            assert!(!bottom(screen, bar));
+            assert!(!bottom(work, RECT { left: bar.left + 1, ..bar }));
+        }
+    }
+    #[test]
+    fn strip_on_every_edge() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        for e in EDGES {
+            let n = if e == ABE_LEFT || e == ABE_TOP { 62 } else { -62 };
+            let work = with_side(screen, e, side(screen, e) + n);
+            let bar = with_side(screen, (e + 2) % 4, side(work, e));
+            for x in EDGES { assert_eq!(strip(screen, work, bar, x), x == e, "任务栏在 {e}，看 {x}"); }
+            // Dock 或别的占位也在这条边：空白比任务栏宽，不动
+            assert!(!strip(screen, with_side(work, e, side(work, e) + n), bar, e));
+            let area = WorkArea { screen, work, bar };
+            assert!(change_side(area, Some(area), e, side(screen, e), |r| r == screen));
+        }
+        // 任务栏竖着时，上面让开顶栏
+        let work = RECT { top: 30, right: 2498, ..screen };
+        for top in [0, 30] { assert!(strip(screen, work, RECT { left: 2498, top, ..screen }, ABE_RIGHT)); }
+        assert!(!strip(screen, work, RECT { left: 2498, top: 12, ..screen }, ABE_RIGHT));
+    }
+    #[test]
+    fn restore_puts_back_the_right_edge() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let area = WorkArea { screen, work: RECT { top: 30, ..screen }, bar: RECT { left: 2498, ..screen } };
+        let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None) }.unwrap();
+        unsafe { SetPropW(h, WORK, Some(HANDLE(1 as _))).unwrap(); }
+        assert!(restore_work(h, |_| Some(area), |r| r == RECT { right: 2498, ..area.work }));
+        assert!(unsafe { GetPropW(h, WORK) }.0.is_null());
+        unsafe { DestroyWindow(h).unwrap(); }
+    }
+    #[test]
+    fn work_area_changes_cancel_write() {
+        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let work = RECT { top: 30, bottom: 1032, ..screen };
+        let area = WorkArea { screen, work, bar: RECT { top: work.bottom, ..screen } };
+        let changed = WorkArea { work: RECT { left: -1900, ..work }, ..area };
+        for current in [None, Some(changed)] {
+            assert!(!change_side(area, current, ABE_BOTTOM, screen.bottom, |_| panic!("不能覆盖新占位")));
+        }
+        assert!(change_side(changed, Some(changed), ABE_BOTTOM, screen.bottom, |r| r == RECT { left: -1900, top: 30, ..screen }));
+    }
+    #[test]
+    fn restore_retries_until_work_is_restored() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let area = WorkArea { screen, work: RECT { top: 30, ..screen }, bar: RECT { top: 1392, ..screen } };
+        let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None) }.unwrap();
+        unsafe { SetPropW(h, WORK, Some(HANDLE(1 as _))).unwrap(); }
+        let marked = || !unsafe { GetPropW(h, WORK) }.0.is_null();
+        assert!(!restore_work(h, |_| None, |_| panic!()));
+        assert!(marked());
+        let mut reads = [Some(area), None].into_iter();
+        assert!(!restore_work(h, |_| reads.next().unwrap(), |_| panic!()));
+        assert!(marked());
+        assert!(!restore_work(h, |_| Some(area), |_| false));
+        assert!(marked());
+        assert!(restore_work(h, |_| Some(area), |r| r == RECT { bottom: 1392, ..area.work }));
+        assert!(!marked());
+        unsafe { SetPropW(h, WORK, Some(HANDLE(1 as _))).unwrap(); }
+        let reserved = WorkArea { work: RECT { bottom: 1380, ..area.work }, ..area };
+        assert!(restore_work(h, |_| Some(reserved), |_| panic!()));
+        assert!(!marked());
+        unsafe { DestroyWindow(h).unwrap(); }
+    }
     #[test]
     fn revives_once() {
         assert!(!stuck(2, 5) && stuck(3, 0) && stuck(0, 6));

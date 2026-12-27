@@ -10,9 +10,11 @@ mod autostart;
 mod bar;
 mod beat;
 mod canvas;
+mod catalog;
 mod center;
 mod config;
 mod desk;
+mod dist;
 mod dock;
 mod drop;
 mod fade;
@@ -25,6 +27,7 @@ mod glance;
 mod gfx;
 mod glide;
 mod helper;
+mod iconset;
 mod hot;
 mod island;
 mod jshost;
@@ -36,14 +39,17 @@ mod lunar;
 mod media;
 mod migrate;
 mod monitor;
+mod ncm;
 mod panel;
 mod notify;
+mod osd;
 mod pinyin;
 mod live;
 mod plog;
 mod plugin;
 mod seek;
 mod popup;
+mod qrc;
 mod settings;
 #[cfg(feature = "shot")]
 mod shot;
@@ -59,6 +65,7 @@ mod wall;
 mod weather;
 mod wifi;
 mod winkey;
+mod quiet;
 mod tasks;
 mod tray;
 
@@ -67,6 +74,25 @@ use std::collections::VecDeque;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
+
+/// 等到屏幕下一次刷新。Windows 11 有专门的节拍可等，比等一次合成提交准；没有时照旧
+pub fn vsync() {
+    type Wait = unsafe extern "system" fn(u32, *const core::ffi::c_void, u32) -> u32;
+    static CLOCK: std::sync::OnceLock<Option<Wait>> = std::sync::OnceLock::new();
+    let clock = CLOCK.get_or_init(|| unsafe {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        if std::env::var("DESKGLAZE_PACE").as_deref() == Ok("flush") { return None; }
+        let f = GetProcAddress(LoadLibraryW(windows::core::w!("dcomp.dll")).ok()?, windows::core::s!("DCompositionWaitForCompositorClock"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Wait>(f))
+    });
+    unsafe {
+        match clock {
+            // 返回 0 是到点了；别的（超时、出错）就按旧办法等，免得空转
+            Some(f) if f(0, std::ptr::null(), 100) == 0 => {}
+            _ => if DwmFlush().is_err() { std::thread::sleep(std::time::Duration::from_millis(8)); }
+        }
+    }
+}
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -114,9 +140,16 @@ pub const NOTE_BIN: usize = 25;
 pub const NOTE_NICS: usize = 26;
 /// 角标的动画换了一帧
 pub const NOTE_BADGE: usize = 27;
+pub const NOTE_SLOT: usize = 31;
 pub const NOTE_UPDATE: usize = 40;
+/// 管理员助手启动好了，可以给它派活
+pub const NOTE_HELPER: usize = 42;
+/// 不抢焦点的面板开着时，点到了别处或按了 Esc
+pub const NOTE_AWAY: usize = 60;
 /// 插件文件变了，见 hot.rs
 pub const NOTE_HOT: usize = 41;
+/// 图标插件的图片解好了，见 iconset.rs
+pub const NOTE_ICONSET: usize = 61;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -156,9 +189,12 @@ pub enum Ev {
     Dirty,
     Display,
     Theme,
+    /// 系统的文本大小可能变了
+    Text,
     Wall,
     Power,
     FullScreen,
+    TaskbarState,
 }
 
 thread_local! {
@@ -242,12 +278,15 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_OPEN => emit(Ev::Open(wp.0)),
         WM_APPBAR => {
             if wp.0 as u32 == ABN_FULLSCREENAPP { emit(Ev::FullScreen) }
+            if wp.0 as u32 == ABN_STATECHANGE { emit(Ev::TaskbarState) }
         }
         WM_DISPLAYCHANGE => emit(Ev::Display),
         WM_CLIPBOARDUPDATE => emit(Ev::Note(NOTE_CLIP)),
         WM_SETTINGCHANGE => {
             if lp.0 != 0 && PCWSTR(lp.0 as _).to_string().is_ok_and(|s| s == "ImmersiveColorSet") { emit(Ev::Theme) }
             if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { emit(Ev::Wall) }
+            if wp.0 as u32 == SPI_SETWORKAREA.0 && APP_CTL.get() == Some(&(h.0 as isize)) { emit(Ev::TaskbarState); }
+            if view::follows() { emit(Ev::Text) }
         }
         WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }
         // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）
@@ -274,12 +313,14 @@ fn shutdown_clean(keep_shots: bool) {
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     fade::stop();
+    let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);
     lens::set(false, HWND::default());
     fx::stop();
     tray::stop();
     notify::quit();
     taskbar::restore(false);
+    if let Some(cfg) = unsaved { let _ = cfg.save(); }
 }
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
@@ -328,7 +369,10 @@ fn main() {
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).is_some_and(|a| a == taskbar::AGAIN)); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
+        // 换回更新前的插件，见 docs/distribution.md
+        Some("--restore-plugin") => { lang::set(config::Config::pick_lang()); catalog::restore(args.get(1).map(String::as_str)); return; }
         Some("--admin-remove") => { admin::remove(); return; }
+        Some("--admin-update") => { admin::update(); return; }
         Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
@@ -401,8 +445,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 DispatchMessageW(&m);
             }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
-            // 与显示器刷新同步
-            if DwmFlush().is_err() { std::thread::sleep(std::time::Duration::from_millis(8)); }
+            vsync();
         } else {
             if !GetMessageW(&mut m, None, 0, 0).as_bool() { return Ok(()); }
             let _ = TranslateMessage(&m);
