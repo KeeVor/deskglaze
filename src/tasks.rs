@@ -118,11 +118,43 @@ fn cmd_of(pid: u32) -> Option<String> {
     }
 }
 
+/// 自带 Java 的软件常用相对路径启动（FinalShell 是 .\jre\bin\java.exe -jar finalshell.jar）。
+/// 拿命令行里的 exe 和它的完整路径对照，去掉相同的结尾，剩下的就是启动时的文件夹。
+/// 只写了 java 的是从 PATH 里找到的，看不出来
+fn start_dir<'a>(exe: &'a str, a: &str) -> Option<&'a str> {
+    let a = a.replace('/', "\\").to_ascii_lowercase();
+    if !a.contains('\\') || a.contains(':') || a.starts_with('\\') || a.split('\\').any(|p| p == "..") { return None; }
+    let a = a.trim_start_matches(".\\");
+    let tail = if a.ends_with(".exe") { format!("\\{a}") } else { format!("\\{a}.exe") };
+    // 只改 ASCII 的大小写，长度不变，截出来的位置才对得上
+    exe.to_ascii_lowercase().ends_with(&tail).then(|| &exe[..exe.len() - tail.len()])
+}
+/// 把最后那个相对路径的 jar 或脚本补成完整的。v 是整条命令行；补完仍不能放心再次打开的返回 None
+fn whole(exe: &str, v: &[String]) -> Option<(Prog, String)> {
+    let (a, args) = v.split_first()?;
+    let (last, rest) = args.split_last()?;
+    let rel = last.replace('/', "\\");
+    let rel = rel.trim_start_matches(".\\");
+    if rel.is_empty() || rel.contains(':') || rel.starts_with('\\') || rel.split('\\').any(|p| p == "..") { return None; }
+    let file = format!("{}\\{rel}", start_dir(exe, a)?);
+    let args: Vec<String> = rest.iter().cloned().chain([file.clone()]).collect();
+    Some((prog(exe, &args).filter(|p| !p.args.is_empty())?, file))
+}
+
 /// 这个进程在运行哪个 Java / Python 程序，以及用什么再次打开
 fn prog_of(pid: u32, exe: &str) -> Option<(Prog, String)> {
     host(exe)?;
     let v = split_cmd(&cmd_of(pid)?);
     let p = prog(exe, v.get(1..)?)?;
+    if p.args.is_empty() {
+        // 启动它的程序可能另外指定了文件夹，所以要看文件在不在
+        if let Some((p, _)) = whole(exe, &v).filter(|w| std::path::Path::new(&w.1).is_file()) {
+            // 直接打开 java.exe 会多出一个控制台窗口，旁边有 javaw.exe 就用它
+            let quiet = std::path::Path::new(exe).with_file_name("javaw.exe");
+            let java = exe.to_ascii_lowercase().ends_with("\\java.exe") && quiet.is_file();
+            return Some((p, if java { quiet.to_string_lossy().into_owned() } else { exe.into() }));
+        }
+    }
     // 虚拟环境里的 python 会转去运行原版，命令行里留着的才是虚拟环境的那个
     let a = &v[0];
     let via = a.contains(":\\") && host(a) == host(exe) && std::path::Path::new(a).is_file();
@@ -267,9 +299,34 @@ pub fn has_floating_popup(exe: &str, exclude_wins: &[isize]) -> bool {
     probe.found
 }
 
+/// Scoop 每个版本放一个文件夹，另有 current 链接指向在用的那个：apps\\arke\\0.15.1\\arke.exe → apps\\arke\\current\\arke.exe。
+/// 系统报告的总是版本文件夹，更新一次就变，不能拿来认应用，存成固定项还会一直打开旧版。
+/// 只有 current 确实是链接、里面也有这个文件时才换，其余的原样返回
+pub fn steady(p: &str) -> std::borrow::Cow<'_, str> {
+    use std::os::windows::fs::MetadataExt;
+    // 列窗口时每个窗口都会问，换成功的记下来，不用每次都查磁盘
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+    let low = p.to_ascii_lowercase();
+    for (i, _) in low.match_indices("\\apps\\") {
+        let root = i + 6;
+        let mut v = p[root..].splitn(3, '\\');
+        let (Some(app), Some(ver), Some(rest)) = (v.next(), v.next(), v.next()) else { continue };
+        if app.is_empty() || ver.is_empty() || rest.is_empty() || ver.eq_ignore_ascii_case("current") { continue; }
+        if let Some(s) = SEEN.lock().unwrap().get(&low) { return s.clone().into(); }
+        let now = format!("{}{app}\\current", &p[..root]);
+        // 0x400 = FILE_ATTRIBUTE_REPARSE_POINT
+        if !std::fs::symlink_metadata(&now).is_ok_and(|m| m.file_attributes() & 0x400 != 0) { continue; }
+        let to = format!("{now}\\{rest}");
+        if !std::path::Path::new(&to).is_file() { continue; }
+        SEEN.lock().unwrap().insert(low, to.clone());
+        return to.into();
+    }
+    p.into()
+}
+
 pub fn key_for(exe: &str, aumid: &str) -> String {
     if aumid.contains('!') { return aumid.to_lowercase(); }
-    let e = exe.to_lowercase();
+    let e = steady(exe).to_lowercase();
     // 浏览器安装的网页应用各自独立成组
     if aumid.contains("_crx_") || aumid.contains("-pwa") { return format!("{e}|{}", aumid.to_lowercase()); }
     e
@@ -278,11 +335,13 @@ pub fn key_for(exe: &str, aumid: &str) -> String {
 pub struct Tasks {
     cache: HashMap<isize, (u32, String, String, Option<(Prog, String)>)>,
     vdm: Option<IVirtualDesktopManager>,
+    /// 最近一次枚举到的真实 Z 序（前到后），排序前保存给 Alt+Tab 使用
+    pub z_order: Vec<isize>,
 }
 
 impl Tasks {
     pub fn new() -> Tasks {
-        Tasks { cache: HashMap::new(), vdm: unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() } }
+        Tasks { cache: HashMap::new(), vdm: unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() }, z_order: vec![] }
     }
 
     /// 会不会出现在任务栏上；会的话，是不是在别的虚拟桌面上
@@ -341,11 +400,46 @@ impl Tasks {
         }
         self.cache.retain(|k, _| out.iter().any(|w| w.hwnd == *k));
         crate::view::keep_mons(|k| out.iter().any(|w| w.hwnd == k));
-        // Z 序会变，按句柄排序保证稳定
+        // Z 序会变，先留一份给 Alt+Tab，再按句柄排序保证 Dock 稳定
+        self.z_order = out.iter().map(|w| w.hwnd).collect();
         out.sort_by_key(|w| w.hwnd);
         out
     }
 }
+
+impl Win {
+    /// 从哪里启动它：窗口自己说的命令、应用商店的应用、程序文件
+    pub fn home(&self) -> String {
+        if !self.open.0.is_empty() { self.open.0.clone() } else if self.key.contains('|') { self.exe.clone() } else if self.aumid.contains('!') { format!("shell:AppsFolder\\{}", self.aumid) } else { self.exe.clone() }
+    }
+}
+
+/// 后台枚举窗口：别的程序忙的时候，一次可能要等上百毫秒，不能占着界面线程。
+/// 结果放在 FOUND 里，再通知界面来取；取走前又枚举了一次，只留最新的
+pub struct Scout(std::sync::mpsc::Sender<u64>, u64);
+pub struct Found { pub wins: Vec<Win>, pub z_order: Vec<isize>, /** 开始枚举时已经收到的最后一次请求 */ pub seq: u64 }
+static FOUND: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
+impl Scout {
+    pub fn new(ui: isize) -> Scout {
+        let (tx, rx) = std::sync::mpsc::channel::<u64>();
+        let _ = std::thread::Builder::new().name("windows".into()).spawn(move || {
+            unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+            let mut t = Tasks::new();
+            while let Ok(mut seq) = rx.recv() {
+                // 排着的几次请求并成一次
+                while let Ok(n) = rx.try_recv() { seq = n; }
+                let wins = t.list();
+                for w in &wins { if !w.key.contains('|') { let _ = display_name(&steady(&w.home())); } }
+                *FOUND.lock().unwrap() = Some(Found { wins, z_order: t.z_order.clone(), seq });
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_WINS), LPARAM(0)); }
+            }
+        });
+        Scout(tx, 0)
+    }
+    /// 请它看一眼现在有哪些窗口。返回这次请求的编号；线程没了返回空
+    pub fn ask(&mut self) -> Option<u64> { self.1 += 1; self.0.send(self.1).ok().map(|_| self.1) }
+}
+pub fn found() -> Option<Found> { FOUND.lock().unwrap().take() }
 
 pub fn hw(h: isize) -> HWND { HWND(h as _) }
 
@@ -463,6 +557,19 @@ fn bring_back(h: HWND) {
 fn command(h: isize, c: u32, op: Op) {
     let r = unsafe { PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0)) };
     if r.is_err_and(|e| e.code() == E_ACCESSDENIED) { admin::send(op, h); }
+}
+pub fn is_window(h: isize) -> bool { h != 0 && unsafe { IsWindow(Some(hw(h))).as_bool() } }
+/// 预检本进程是否具备向目标窗口直接投递消息的权限（WM_NULL 零副作用；UIPI 拒绝时返回 false）
+pub fn can_direct_close(h: isize) -> bool {
+    is_window(h) && unsafe { PostMessageW(Some(hw(h)), WM_NULL, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+/// 当前前台窗口是否为 h 本身或其拥有的顶层窗口
+pub fn is_fg_for(h: isize) -> bool {
+    if !is_window(h) { return false; }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() { return false; }
+    let target = hw(h);
+    fg == target || unsafe { GetAncestor(fg, GA_ROOT) } == target || unsafe { GetAncestor(fg, GA_ROOTOWNER) } == target
 }
 pub fn minimize(h: isize) { command(h, SC_MINIMIZE, Op::Min); }
 pub fn close(h: isize) { command(h, SC_CLOSE, Op::Close); }
@@ -803,7 +910,16 @@ pub fn bin_async(ui: HWND) {
     if r.is_err() { WANT.store(0, SeqCst); }
 }
 
+/// 应用的名称。问系统要几毫秒，几十个应用加起来就是一下明显的停顿：问过的记住，后台枚举窗口时先问好
 pub fn display_name(target: &str) -> Option<String> {
+    static KNOWN: std::sync::Mutex<Option<HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
+    if let Some(n) = KNOWN.lock().unwrap().get_or_insert_default().get(target) { return n.clone(); }
+    let n = ask_name(target);
+    // 问不到的不记，可能只是文件一时读不了
+    if n.is_some() { KNOWN.lock().unwrap().get_or_insert_default().insert(target.into(), n.clone()); }
+    n
+}
+fn ask_name(target: &str) -> Option<String> {
     unsafe {
         if target.to_lowercase().ends_with(".exe") {
             let ps: Option<IPropertyStore> = SHGetPropertyStoreFromParsingName(&HSTRING::from(target), None, GPS_DEFAULT).ok();
@@ -845,7 +961,7 @@ pub fn target_key(t: &str) -> String {
     if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
         // AppsFolder 里的桌面应用会以 {已知文件夹GUID}\路径 或自定义 AUMID 表示
         if a.contains('!') { return a.to_lowercase(); }
-        if let Some(p) = appsfolder_exe(t) { return p.to_lowercase(); }
+        if let Some(p) = appsfolder_exe(t) { return steady(&p).to_lowercase(); }
         return a.to_lowercase();
     }
     if t.to_lowercase().ends_with(".lnk") {
@@ -856,7 +972,7 @@ pub fn target_key(t: &str) -> String {
             return prog(&exe, &split_args(&args)).map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
         }
     }
-    t.to_lowercase()
+    steady(t).to_lowercase()
 }
 
 fn appsfolder_exe(t: &str) -> Option<String> {
@@ -915,13 +1031,13 @@ pub fn aumid_exe(aumid: &str) -> Option<String> {
 
 // ---------- 启动 ----------
 
-/// 把文件放进剪贴板，可在资源管理器里粘贴
-pub fn copy_files(v: &[String]) {
+/// 把文件放进剪贴板，可在资源管理器里粘贴；返回是否真的放进去了
+pub fn copy_files(v: &[String]) -> bool {
     let mut w: Vec<u16> = v.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
     w.push(0);
     let d = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, fWide: true.into(), ..Default::default() };
     // 15 = CF_HDROP
-    unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()); }
+    unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()) }
 }
 /// 剪贴板里复制的文件
 pub fn clip_files() -> Vec<String> {
@@ -958,22 +1074,31 @@ pub fn drag_files(v: &[String]) -> bool {
         r.unwrap_or(false)
     }
 }
-pub fn copy_text(s: &str) {
+/// 返回是否真的放进去了
+pub fn copy_text(s: &str) -> bool {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)); }
+    unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)) }
 }
-unsafe fn put_clip(kind: u32, data: &[u8]) {
+unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
     use windows::Win32::System::{DataExchange::*, Memory::*};
-    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return };
+    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
     let p = GlobalLock(m) as *mut u8;
-    if p.is_null() { let _ = GlobalFree(Some(m)); return; }
+    if p.is_null() { let _ = GlobalFree(Some(m)); return false; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
     let _ = GlobalUnlock(m);
-    if OpenClipboard(None).is_err() { let _ = GlobalFree(Some(m)); return; }
+    // 别的程序可能正占着剪贴板，稍等几次
+    let mut n = 0;
+    while OpenClipboard(None).is_err() {
+        n += 1;
+        if n > 5 { let _ = GlobalFree(Some(m)); return false; }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
     let _ = EmptyClipboard();
     // 成功后内存归系统；没交出去的自己释放
-    if SetClipboardData(kind, Some(HANDLE(m.0))).is_err() { let _ = GlobalFree(Some(m)); }
+    let ok = SetClipboardData(kind, Some(HANDLE(m.0))).is_ok();
+    if !ok { let _ = GlobalFree(Some(m)); }
     let _ = CloseClipboard();
+    ok
 }
 /// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
 pub fn clip_note() -> Option<String> {
@@ -1206,8 +1331,8 @@ pub fn link_info(f: &str) -> Option<crate::startpins::Link> {
     }
 }
 
-const SHOT_W: u32 = 448;
-const SHOT_H: u32 = 260;
+pub const SHOT_W: u32 = 448;
+pub const SHOT_H: u32 = 260;
 const SHOT_MAGIC: &[u8; 4] = b"DGS1";
 
 fn fit_shot(w: u32, h: u32) -> (u32, u32) {
@@ -1337,6 +1462,17 @@ static SHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// 留下来的预览帧：窗口 → (宽, 高, 像素)
 static SHOTS: std::sync::Mutex<Option<HashMap<isize, (u32, u32, Vec<u8>)>>> = std::sync::Mutex::new(None);
 
+/// 「窗口预览」开关变过几次。抓一帧期间开关动过，抓到的就不要了
+static SHOTS_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn shots_gen() -> u32 { SHOTS_GEN.load(std::sync::atomic::Ordering::SeqCst) }
+/// 存一帧；开关关着、或从开始抓到现在动过，就不存
+fn put_shot(h: isize, gen: u32, s: (u32, u32, Vec<u8>)) -> bool {
+    let mut g = SHOTS.lock().unwrap();
+    if !shots_enabled() || gen != shots_gen() { return false; }
+    g.get_or_insert_with(HashMap::new).insert(h, s);
+    true
+}
+
 pub fn shots_enabled() -> bool { SHOTS_ON.load(std::sync::atomic::Ordering::SeqCst) }
 
 fn remove_shots_file(path: &std::path::Path) {
@@ -1348,48 +1484,144 @@ fn remove_shots_file(path: &std::path::Path) {
 pub fn set_shots_enabled(on: bool) {
     {
         let mut g = SHOTS.lock().unwrap();
-        SHOTS_ON.store(on, std::sync::atomic::Ordering::SeqCst);
+        if SHOTS_ON.swap(on, std::sync::atomic::Ordering::SeqCst) != on { SHOTS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
         if !on { *g = None; }
     }
+    if !on { if let Some(s) = SHOOTER.get() { s.clear(); crate::peek::close(); } }
     if !on && !cfg!(feature = "shot") { remove_shots_file(&shot_cache_path()); }
 }
 
 /// 立即清空内存中的所有预览帧（不依赖调用方局部记录）
 pub fn clear_shots() { *SHOTS.lock().unwrap() = None; }
 
-/// 让后台线程给窗口留一帧。抓一帧要几十毫秒，还得等那个窗口自己画，放在界面线程上会让动画掉帧
-pub fn shoot(h: isize) {
-    if !shots_enabled() { return; }
-    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<isize>> = std::sync::OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<isize>();
-        std::thread::spawn(move || for h in rx {
-            if !shots_enabled() { continue; }
-            // 排到的时候已经最小化或正在做还原渐隐就不抓，免得把之前留好的那帧盖掉
-            let w = hw(h);
-            if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) { continue; }
-            if let Some(s) = snapshot(h) {
-                let mut g = SHOTS.lock().unwrap();
-                if shots_enabled() { g.get_or_insert_with(HashMap::new).insert(h, s); }
-            }
-        });
-        tx
-    });
-    let _ = tx.send(h);
+/// 最多几个线程同时抓帧，各用一个子进程（见 peek.rs）。抓的时候要等那个窗口自己画，它没响应时要占着直到超时；留两个，卡住一个时别的窗口还能抓
+const SHOT_WORKERS: usize = 2;
+/// 最多排多少扇窗口
+const SHOT_WAIT: usize = 32;
+/// 哪个窗口：窗口句柄会被系统重复使用，进程号和启动时间也相同才是同一个
+type Who = (u32, u64);
+/// done 不用发消息：这一帧抓完、或者不抓了，它跟着丢掉，等的一方就知道了
+struct Job { h: isize, who: Who, gen: u32, done: Vec<std::sync::mpsc::Sender<()>> }
+struct Busy { h: isize, at: std::time::Instant, done: Vec<std::sync::mpsc::Sender<()>> }
+/// 抓得慢的窗口：连着慢了几次、到什么时候才再试
+struct Slow { who: Who, n: u32, until: std::time::Instant }
+#[derive(Default)]
+struct Queue { wait: std::collections::VecDeque<Job>, busy: Vec<Busy>, workers: usize, slow: HashMap<isize, Slow> }
+/// 抓帧的排队和线程。线程干完活就退出，没事时一个都不留
+struct Shooter {
+    q: std::sync::Mutex<Queue>,
+    who: Box<dyn Fn(isize) -> Who + Send + Sync>,
+    /// 返回那个窗口用了多久
+    take: Box<dyn Fn(isize, Who, u32) -> std::time::Duration + Send + Sync>,
+    /// 抓一帧超过这么久算慢
+    late: std::time::Duration,
+    /// 慢过一次后先歇多久，再慢就翻倍，最多十六倍
+    rest: std::time::Duration,
 }
-/// 同步抓一帧并写入缓存（无动画最小化前调用，避免后台线程与最小化竞态）
-pub fn capture_now(h: isize) -> bool {
-    if !shots_enabled() { return false; }
+static SHOOTER: std::sync::OnceLock<std::sync::Arc<Shooter>> = std::sync::OnceLock::new();
+fn shooter() -> &'static std::sync::Arc<Shooter> {
+    SHOOTER.get_or_init(|| Shooter::new(who_of, |h, who, gen| {
+        let cost = std::cell::Cell::new(std::time::Duration::ZERO);
+        capture_now(h, who, gen, |h| { let (s, d) = crate::peek::take(h); cost.set(d); s });
+        cost.get()
+    }, LOOK_WAIT, std::time::Duration::from_secs(20)))
+}
+fn who_of(h: isize) -> Who {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hw(h), Some(&mut pid)); }
+    (pid, if pid != 0 { start_of(pid) } else { 0 })
+}
+impl Shooter {
+    fn new(who: impl Fn(isize) -> Who + Send + Sync + 'static, take: impl Fn(isize, Who, u32) -> std::time::Duration + Send + Sync + 'static, late: std::time::Duration, rest: std::time::Duration) -> std::sync::Arc<Shooter> {
+        std::sync::Arc::new(Shooter { q: Default::default(), who: Box::new(who), take: Box::new(take), late, rest })
+    }
+    /// 排上一扇窗口，已经在排或正在抓的不重复排。done 有值的是等着收起的，插到最前面。
+    /// 返回 false：现在抓不了（歇着、排满了、线程都卡住了），沿用原来那帧
+    fn ask(self: &std::sync::Arc<Self>, h: isize, gen: u32, done: Option<std::sync::mpsc::Sender<()>>) -> bool {
+        let who = (self.who)(h);
+        let mut q = self.q.lock().unwrap();
+        let q = &mut *q;
+        if let Some(s) = q.slow.get(&h) {
+            if s.who != who { q.slow.remove(&h); } else if s.until > std::time::Instant::now() { return false; }
+        }
+        let stuck = |b: &Busy| b.at.elapsed() >= self.late;
+        if let Some(b) = q.busy.iter_mut().find(|b| b.h == h) {
+            if stuck(b) { return false; }
+            b.done.extend(done);
+            return true;
+        }
+        if done.is_some() && q.busy.len() >= SHOT_WORKERS && q.busy.iter().all(stuck) { return false; }
+        q.wait.retain(|j| j.gen == gen);
+        let first = done.is_some();
+        let old = q.wait.iter().position(|j| j.h == h).and_then(|i| if first { q.wait.remove(i) } else { q.wait[i].who = who; None });
+        if first {
+            let mut all = old.map_or_else(Vec::new, |j| j.done);
+            all.extend(done);
+            q.wait.push_front(Job { h, who, gen, done: all });
+            q.wait.truncate(SHOT_WAIT);
+        } else if !q.wait.iter().any(|j| j.h == h) {
+            if q.wait.len() >= SHOT_WAIT { return false; }
+            q.wait.push_back(Job { h, who, gen, done: vec![] });
+        }
+        if q.workers < SHOT_WORKERS {
+            let me = self.clone();
+            if std::thread::Builder::new().stack_size(512 * 1024).spawn(move || me.work()).is_ok() { q.workers += 1; }
+            else if q.workers == 0 { q.wait.clear(); return false; }
+        }
+        true
+    }
+    fn work(&self) {
+        loop {
+            let (h, who, gen) = {
+                let mut q = self.q.lock().unwrap();
+                let q = &mut *q;
+                // 另一个线程正卡着：以前就慢的窗口这次不抓了，别把剩下的这个也搭进去
+                let stuck = q.busy.iter().any(|b| b.at.elapsed() >= self.late);
+                let job = loop { match q.wait.pop_front() { Some(j) if stuck && q.slow.contains_key(&j.h) => {} j => break j } };
+                let Some(j) = job else { q.workers -= 1; return };
+                q.busy.push(Busy { h: j.h, at: std::time::Instant::now(), done: j.done });
+                (j.h, j.who, j.gen)
+            };
+            let cost = (self.take)(h, who, gen);
+            let mut q = self.q.lock().unwrap();
+            let Some(i) = q.busy.iter().position(|b| b.h == h) else { continue };
+            q.busy.swap_remove(i);
+            if cost >= self.late {
+                let n = q.slow.get(&h).filter(|s| s.who == who).map_or(0, |s| (s.n + 1).min(4));
+                q.slow.insert(h, Slow { who, n, until: std::time::Instant::now() + self.rest * (1 << n) });
+            } else { q.slow.remove(&h); }
+        }
+    }
+    /// 预览关了：没轮到的都不抓了
+    fn clear(&self) { let mut q = self.q.lock().unwrap(); q.wait.clear(); q.slow.clear(); }
+    /// 窗口关了，不用再记着它慢
+    fn keep(&self, live: impl Fn(isize) -> bool) { self.q.lock().unwrap().slow.retain(|h, _| live(*h)); }
+}
+
+/// 让后台线程给窗口留一帧。抓一帧要几十毫秒，还得等那个窗口自己画，放在界面线程上会让动画掉帧
+pub fn shoot(h: isize) { if shots_enabled() { shooter().ask(h, shots_gen(), None); } }
+/// 留最后一帧最多等多久，等不到就直接收起
+const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// 先留一帧预览再最小化。抓帧要等那个窗口自己画，它没响应就一直等下去，所以全在后台做，界面不等
+pub fn minimize_shot(h: isize) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if !shots_enabled() || !shooter().ask(h, shots_gen(), Some(tx)) { return minimize(h); }
+    if std::thread::Builder::new().stack_size(512 * 1024).spawn(move || { let _ = rx.recv_timeout(LOOK_WAIT); minimize(h); }).is_err() { minimize(h); }
+}
+/// 抓一帧并写入缓存。要等那个窗口自己画，不能在界面线程上调用
+fn capture_now(h: isize, who: Who, gen: u32, take: impl Fn(isize) -> Option<(u32, u32, Vec<u8>)>) -> bool {
+    if !shots_enabled() || gen != shots_gen() || who_of(h) != who { return false; }
+    // 排到的时候已经最小化或正在做还原渐隐就不抓，免得把之前留好的那帧盖掉
     let w = hw(h);
-    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) { return false; }
-    let Some(s) = snapshot(h) else { return false };
-    let mut g = SHOTS.lock().unwrap();
-    if !shots_enabled() { return false; }
-    g.get_or_insert_with(HashMap::new).insert(h, s);
-    true
+    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || self_drawn(w) { return false; }
+    let Some(s) = take(h) else { return false };
+    // 等的时候已经收起了，抓到的多半不是原来的样子；窗口也可能已经换了一个
+    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || who_of(h) != who { return false; }
+    put_shot(h, gen, s)
 }
 /// 直接接收 WGC 捕获到的 GPU 纹理字节（按 row_pitch 裁掉透明外边并均值缩小后入库）
 pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32) -> bool {
+    let gen = shots_gen();
     if !shots_enabled() { return false; }
     if h == 0 || sw < 16 || sh < 16 || row_pitch < (sw * 4) as usize || src.len() < (sh as usize - 1) * row_pitch + (sw * 4) as usize { return false; }
     let (mut opaque, mut min_x, mut max_x, mut min_y, mut max_y) = (0usize, sw, 0u32, sh, 0u32);
@@ -1419,24 +1651,28 @@ pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32
     };
     let (dw, dh) = fit_shot(crop.2, crop.3);
     let px = scale_shot_pitch(src, row_pitch, crop, dw, dh, force_opaque);
-    if near_black(&px) { return false; }
-    let mut g = SHOTS.lock().unwrap();
-    if !shots_enabled() { return false; }
-    g.get_or_insert_with(HashMap::new).insert(h, (dw, dh, px));
-    true
+    !near_black(&px) && put_shot(h, gen, (dw, dh, px))
 }
 pub fn has_shot(h: isize) -> bool { SHOTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&h)) }
 pub fn shot_size(h: isize) -> Option<(u32, u32)> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| (s.0, s.1)) }
 pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| f(s.0, s.1, &s.2)) }
-pub fn keep_shots(live: impl Fn(isize) -> bool) { if let Some(m) = SHOTS.lock().unwrap().as_mut() { m.retain(|h, _| live(*h)); } }
+pub fn keep_shots(live: impl Fn(isize) -> bool) {
+    if let Some(m) = SHOTS.lock().unwrap().as_mut() { m.retain(|h, _| live(*h)); }
+    if let Some(s) = SHOOTER.get() { s.keep(live); }
+}
 
 fn shot_cache_path() -> std::path::PathBuf { std::env::temp_dir().join("deskglaze-shots.bin") }
+
+/// 暂存文件最多存几帧
+const SHOT_KEEP: usize = 32;
+/// 暂存文件最大能有多大，超过的一定不是自己写的
+const SHOT_FILE: u64 = 8 + SHOT_KEEP as u64 * (28 + SHOT_W as u64 * SHOT_H as u64 * 4);
 
 fn encode_shots(entries: &[(isize, u32, u64, u32, u32, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(SHOT_MAGIC);
-    out.extend_from_slice(&(entries.len().min(32) as u32).to_le_bytes());
-    for &(h, pid, st, w, ht, px) in entries.iter().take(32) {
+    out.extend_from_slice(&(entries.len().min(SHOT_KEEP) as u32).to_le_bytes());
+    for &(h, pid, st, w, ht, px) in entries.iter().take(SHOT_KEEP) {
         if w < 16 || ht < 16 || w > SHOT_W || ht > SHOT_H || px.len() != (w * ht * 4) as usize { continue; }
         out.extend_from_slice(&(h as i64).to_le_bytes());
         out.extend_from_slice(&pid.to_le_bytes());
@@ -1452,8 +1688,8 @@ fn decode_shots(buf: &[u8]) -> Vec<(isize, u32, u64, u32, u32, Vec<u8>)> {
     if buf.len() < 8 || &buf[..4] != SHOT_MAGIC { return vec![]; }
     let count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
     let mut off = 8;
-    let mut out = Vec::with_capacity(count.min(32));
-    for _ in 0..count.min(32) {
+    let mut out = Vec::with_capacity(count.min(SHOT_KEEP));
+    for _ in 0..count.min(SHOT_KEEP) {
         if off + 28 > buf.len() { break; }
         let h = i64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as isize;
         let pid = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
@@ -1475,28 +1711,17 @@ fn save_shots_to(path: &std::path::Path) {
         remove_shots_file(path);
         return;
     }
-    let snap: Vec<(isize, u32, u32, Vec<u8>)> = {
+    let all: Vec<isize> = SHOTS.lock().unwrap().as_ref().map_or_else(Vec::new, |m| m.keys().copied().collect());
+    let mut live: Vec<(bool, isize, Who)> = all.into_iter().filter(|&h| unsafe { IsWindow(Some(hw(h))) }.as_bool()).map(|h| (!unsafe { IsIconic(hw(h)) }.as_bool(), h, who_of(h))).filter(|x| x.2.0 != 0 && x.2.1 != 0).collect();
+    // 存不下时先留最小化的：看得见的窗口重启后还能再抓
+    live.sort_unstable();
+    // 只复制要写的这几张
+    let data = {
         let g = SHOTS.lock().unwrap();
-        match g.as_ref() {
-            Some(m) => m.iter().map(|(&h, (w, ht, px))| (h, *w, *ht, px.clone())).collect(),
-            None => Vec::new(),
-        }
+        let v: Vec<_> = g.iter().flat_map(|m| live.iter().filter_map(|&(_, h, (pid, st))| m.get(&h).map(|(w, ht, px)| (h, pid, st, *w, *ht, px.as_slice())))).take(SHOT_KEEP).collect();
+        if v.is_empty() { None } else { Some(encode_shots(&v)) }
     };
-    let mut live = Vec::new();
-    for (h, w, ht, px) in snap {
-        let wh = hw(h);
-        if !unsafe { IsWindow(Some(wh)) }.as_bool() { continue; }
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(wh, Some(&mut pid)); }
-        let st = if pid != 0 { start_of(pid) } else { 0 };
-        if pid != 0 && st != 0 { live.push((h, pid, st, w, ht, px)); }
-    }
-    if !shots_enabled() || live.is_empty() {
-        remove_shots_file(path);
-        return;
-    }
-    let refs: Vec<_> = live.iter().map(|(h, p, s, w, ht, px)| (*h, *p, *s, *w, *ht, px.as_slice())).collect();
-    let data = encode_shots(&refs);
+    let Some(data) = data.filter(|_| shots_enabled()) else { return remove_shots_file(path) };
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, data).is_ok() { let _ = std::fs::rename(&tmp, path); }
 }
@@ -1510,10 +1735,11 @@ fn load_shots_from(path: &std::path::Path) {
         remove_shots_file(path);
         return;
     }
-    let buf = std::fs::read(path);
+    // 最多读到上限多一个字节：太大的不是自己写的，不要
+    let buf = std::fs::File::open(path).and_then(|f| { use std::io::Read; let mut b = vec![]; f.take(SHOT_FILE + 1).read_to_end(&mut b).map(|_| b) });
     // 无论文件是否有效，读取后立即删除，避免未加密窗口截图长期留在磁盘上
     remove_shots_file(path);
-    let Ok(buf) = buf else { return };
+    let Some(buf) = buf.ok().filter(|b| b.len() as u64 <= SHOT_FILE) else { return };
     let entries = decode_shots(&buf);
     if entries.is_empty() { return; }
     let mut restored = HashMap::new();
@@ -1601,18 +1827,18 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
         let mut ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(2)).as_bool();
         if !ok { ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(0)).as_bool(); }
         let _ = GdiFlush();
-        let raw = if ok && !bits.is_null() { Some(std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize).to_vec()) } else { None };
+        // 直接在位图里裁剪、缩小，不另外复制一整张
+        let out = (ok && !bits.is_null()).then(|| {
+            let px = std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize);
+            let (sw, sh) = (width as u32, height as u32);
+            let crop = prepare_shot_region(px, sw, sh, if has_ef { crop_rect(wr, ef) } else { (0, 0, sw, sh) });
+            let (dw, dh) = fit_shot(crop.2, crop.3);
+            (dw, dh, if crop == (0, 0, sw, sh) && (dw, dh) == (sw, sh) { px.to_vec() } else { scale_shot_crop(px, sw, sh, crop, dw, dh) })
+        });
         SelectObject(mem, old);
         let _ = DeleteObject(hb.into());
         let _ = DeleteDC(mem);
-        let mut px = raw?;
-        let (sw, sh) = (width as u32, height as u32);
-        let init_crop = if has_ef { crop_rect(wr, ef) } else { (0, 0, sw, sh) };
-        let crop = prepare_shot_region(&mut px, sw, sh, init_crop);
-        let (dw, dh) = fit_shot(crop.2, crop.3);
-        let px = if crop == (0, 0, sw, sh) && (dw, dh) == (sw, sh) { px } else { scale_shot_crop(&px, sw, sh, crop, dw, dh) };
-        if near_black(&px) { return None; }
-        Some((dw, dh, px))
+        out.filter(|s| !near_black(&s.2))
     }
 }
 
@@ -1899,7 +2125,7 @@ mod tests {
         std::fs::write(&cache, b"stale").unwrap();
         std::fs::write(&tmp, b"stale-tmp").unwrap();
         assert!(!store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
-        assert!(!capture_now(id));
+        assert!(!capture_now(id, who_of(id), shots_gen(), snapshot));
         shoot(id);
         std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(!has_shot(id));
@@ -1929,14 +2155,51 @@ mod tests {
         load_shots_from(&cache);
         assert!(!cache.exists(), "load_shots 读取无效缓存后也必须立即删盘");
 
+        // 内容有效但大得不对的文件不读，照样删掉
+        save_shots_to(&cache);
+        let mut big = std::fs::read(&cache).unwrap();
+        big.resize(SHOT_FILE as usize + 1, 0);
+        std::fs::write(&cache, big).unwrap();
+        clear_shots();
+        load_shots_from(&cache);
+        assert!(!cache.exists() && !has_shot(id));
+
         // 4. 内存缓存为空（SHOTS == None）时，save_shots_to 同样主动删除旧文件
         clear_shots();
         std::fs::write(&cache, b"stale-when-none").unwrap();
         save_shots_to(&cache);
         assert!(!cache.exists(), "SHOTS 为 None 时 save_shots 也应删掉残留旧文件");
 
+        // 窗口没响应时：照样马上返回，不卡住调用的一方；抓帧卡着的时候再来一次也一样
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t = std::thread::spawn(move || unsafe {
+                let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("DeskGlazeShotPrivacyFixture"), w!("deskglaze shot stuck fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 320, 240, None, None, None, None).unwrap();
+                tx.send(h.0 as isize).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let mut m = MSG::default();
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                while std::time::Instant::now() < end && !IsIconic(h).as_bool() {
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let ok = IsIconic(h).as_bool();
+                let _ = DestroyWindow(h);
+                ok
+            });
+            let stuck = rx.recv().unwrap();
+            let at = std::time::Instant::now();
+            minimize_shot(stuck);
+            minimize_shot(stuck);
+            assert!(at.elapsed().as_millis() < 100, "{:?}", at.elapsed());
+            assert!(t.join().unwrap(), "恢复响应后要收起来");
+        }
+
         // 5. 运行中由开转关：清空内存缓存且退出不再写盘
-        assert!(capture_now(id));
+        assert!(!capture_now(id, (1, 1), shots_gen(), snapshot), "句柄换了主人就不抓");
+        assert!(!capture_now(id, who_of(id), shots_gen().wrapping_sub(1), snapshot), "开关动过，旧的不要");
+        assert!(!has_shot(id));
+        assert!(capture_now(id, who_of(id), shots_gen(), snapshot));
         assert!(has_shot(id));
         SHOTS_ON.store(false, std::sync::atomic::Ordering::SeqCst);
         clear_shots();
@@ -1947,6 +2210,105 @@ mod tests {
         unsafe { let _ = DestroyWindow(hwnd); }
         let _ = std::fs::remove_dir_all(&dir);
         SHOTS_ON.store(prev, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 假的抓帧：gate 里的窗口一直卡着，直到从里面拿掉
+    struct Fake { s: std::sync::Arc<Shooter>, gate: std::sync::Arc<std::sync::Mutex<Vec<isize>>>, seen: std::sync::Arc<std::sync::Mutex<Vec<isize>>> }
+    fn fake(gate: &[isize], late: u64, rest: u64) -> Fake {
+        use std::sync::{Arc, Mutex};
+        let (gate, seen) = (Arc::new(Mutex::new(gate.to_vec())), Arc::new(Mutex::new(vec![])));
+        let (g, v) = (gate.clone(), seen.clone());
+        let ms = std::time::Duration::from_millis;
+        let s = Shooter::new(|h| (h as u32, 1), move |h, _, _| {
+            v.lock().unwrap().push(h);
+            let t = std::time::Instant::now();
+            while g.lock().unwrap().contains(&h) { std::thread::sleep(ms(2)); }
+            t.elapsed()
+        }, ms(late), ms(rest));
+        Fake { s, gate, seen }
+    }
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let t = std::time::Instant::now();
+        while !f() { assert!(t.elapsed().as_secs() < 5, "{what}"); std::thread::sleep(std::time::Duration::from_millis(2)); }
+    }
+    impl Fake {
+        fn busy(&self) -> usize { self.s.q.lock().unwrap().busy.len() }
+        fn idle(&self) { until("线程要退出", || self.s.q.lock().unwrap().workers == 0); }
+        fn free(&self) { self.gate.lock().unwrap().clear(); }
+    }
+
+    #[test]
+    fn shooter_passes_a_stuck_window_and_backs_off() {
+        let f = fake(&[1], 100, 60_000);
+        assert!(f.s.ask(1, 0, None));
+        until("开始抓", || f.busy() == 1);
+        for h in 2..12 { assert!(f.s.ask(h, 0, None)); }
+        until("一个卡住，别的照样抓完", || f.seen.lock().unwrap().len() == 11);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(!f.s.ask(1, 0, None), "还卡着的不再排");
+        f.free();
+        f.idle();
+        assert!(!f.s.ask(1, 0, None), "刚慢过，先歇着");
+        f.s.keep(|_| false);
+        assert!(f.s.ask(1, 0, None));
+        f.idle();
+        assert!(f.s.q.lock().unwrap().slow.is_empty(), "又快了就不再记着");
+    }
+
+    #[test]
+    fn shooter_rests_longer_each_time() {
+        let f = fake(&[1], 20, 1);
+        for n in 0..3 {
+            until("歇够了再试", || f.s.ask(1, 0, None));
+            until("开始抓", || f.busy() == 1);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            f.free();
+            f.idle();
+            f.gate.lock().unwrap().push(1);
+            assert_eq!(f.s.q.lock().unwrap().slow[&1].n, n);
+        }
+    }
+
+    #[test]
+    fn shooter_queue_is_bounded_and_unique() {
+        // 两个都卡住：线程不再增加，排队有上限，等着收起的马上得到答复
+        let f = fake(&[1, 2], 60, 1);
+        assert!(f.s.ask(1, 0, None) && f.s.ask(2, 0, None));
+        until("都开始抓", || f.busy() == 2);
+        for _ in 0..3 { for h in 10..80 { f.s.ask(h, 0, None); } }
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(f.s.ask(41, 0, Some(tx)), "还没到算卡住的时候，先排上");
+        {
+            let q = f.s.q.lock().unwrap();
+            assert_eq!((q.wait.len(), q.workers, q.wait[0].h), (SHOT_WAIT, SHOT_WORKERS, 41));
+            assert_eq!(q.wait.iter().filter(|j| j.h == 41).count(), 1);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let (tx, late) = std::sync::mpsc::channel();
+        assert!(!f.s.ask(90, 0, Some(tx)));
+        assert!(late.recv().is_err(), "不抓了要马上知道");
+        // 开关动过：旧的一代全部作废，等着的也马上知道
+        assert!(f.s.ask(100, 1, None));
+        assert!(rx.recv().is_err());
+        assert_eq!(f.s.q.lock().unwrap().wait.len(), 1);
+        f.s.clear();
+        f.free();
+        f.idle();
+        assert_eq!(f.seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn shooter_tells_when_done() {
+        let f = fake(&[1], 5_000, 1);
+        assert!(f.s.ask(1, 0, None));
+        until("开始抓", || f.busy() == 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(f.s.ask(1, 0, Some(tx)), "正在抓的就等它");
+        assert!(matches!(rx.recv_timeout(std::time::Duration::from_millis(30)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        f.free();
+        assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
+        f.idle();
+        assert_eq!(*f.seen.lock().unwrap(), [1]);
     }
 
     #[test]
@@ -2148,6 +2510,30 @@ mod prog_tests {
     }
 
     #[test]
+    fn relative_programs_are_completed() {
+        const FS: &str = "D:\\soft\\finalshell\\jre\\bin\\java.exe";
+        for a in [".\\jre\\bin\\java.exe", "jre/bin/java", ".\\JRE\\bin\\java"] { assert_eq!(start_dir(FS, a), Some("D:\\soft\\finalshell"), "{a}"); }
+        assert_eq!(start_dir(FS, ".\\java.exe"), Some("D:\\soft\\finalshell\\jre\\bin"));
+        // 从 PATH 找到的、完整路径、往上走的、对不上的
+        for a in ["java", "java.exe", "", FS, "..\\bin\\java.exe", "\\jre\\bin\\java.exe", "e\\bin\\java.exe"] { assert_eq!(start_dir(FS, a), None, "{a}"); }
+        let w = |s: &str| whole(FS, &split_cmd(s));
+        let (p, f) = w(".\\jre\\bin\\java.exe -Dsun.java2d.opengl=false -XX:MinHeapFreeRatio=20 -jar finalshell.jar").unwrap();
+        assert_eq!(f, "D:\\soft\\finalshell\\finalshell.jar");
+        assert_eq!(p, Prog { key: "java|d:\\soft\\finalshell\\finalshell.jar".into(), args: "-Dsun.java2d.opengl=false -XX:MinHeapFreeRatio=20 -jar D:\\soft\\finalshell\\finalshell.jar".into() });
+        // 固定以后还是同一个程序
+        assert_eq!(pin_key("D:\\soft\\finalshell\\jre\\bin\\javaw.exe", &p.args), p.key);
+        // 可能带令牌的、没有 jar 的，照旧不给
+        for a in ["-jar a.jar --token SECRET", "-Dpassword=SECRET -jar a.jar", "-cp a.jar Main", "-jar ..\\a.jar", ""] { assert!(w(&format!(".\\jre\\bin\\java.exe {a}")).is_none(), "{a}"); }
+    }
+    /// 实机：列出开着的 Java / Python 程序和再次打开的办法
+    #[test]
+    #[ignore]
+    fn live_hosted_windows() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        for w in Tasks::new().list().iter().filter(|w| host(&w.exe).is_some()) { println!("{} | {} | {:?}", w.title, w.key, w.open); }
+    }
+
+    #[test]
     fn other_apps_keep_their_key() {
         assert_eq!(pin_key("C:\\App\\A.exe", "--x"), "c:\\app\\a.exe");
         assert_eq!(pin_key(JW, ""), JW.to_lowercase());
@@ -2189,6 +2575,49 @@ mod prog_tests {
         assert_eq!(tray_main(&a, &[b]), a);
     }
 
+    /// 照 Scoop 的样子搭一个：更新前后、固定的是哪种路径，都认成同一个应用
+    #[test]
+    fn scoop_updates_keep_the_same_app() {
+        let root = std::env::temp_dir().join(format!("deskglaze-scoop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("Apps\\Arke");
+        for v in ["0.15.1", "0.15.2"] { std::fs::create_dir_all(app.join(v)).unwrap(); std::fs::write(app.join(v).join("Arke.exe"), "").unwrap(); }
+        let at = |v: &str| app.join(v).join("Arke.exe").to_string_lossy().into_owned();
+        // 还没有链接：各是各的
+        assert_eq!(steady(&at("0.15.1")), at("0.15.1"));
+        let link = |v: &str| {
+            let _ = std::fs::remove_dir(app.join("current"));
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(app.join("current")).arg(app.join(v)).output().unwrap().status.success());
+        };
+        let key = at("current").to_lowercase();
+        for v in ["0.15.1", "0.15.2"] {
+            link(v);
+            assert_eq!((key_for(&at(v), ""), pin_key(&at("0.15.1"), ""), pin_key(&at("current"), "")), (key.clone(), key.clone(), key.clone()));
+            assert!(crate::tray::matches_key(&key, &at(v), ""));
+        }
+        assert_eq!(steady(&at("0.15.1")), at("current"));
+        // current 里没有的程序不换，免得打不开
+        std::fs::write(app.join("0.15.1\\old.exe"), "").unwrap();
+        let old = app.join("0.15.1\\old.exe").to_string_lossy().into_owned();
+        assert_eq!(steady(&old), old);
+        // 同名的普通文件夹不算
+        std::fs::create_dir_all(root.join("apps\\x\\current")).unwrap();
+        std::fs::create_dir_all(root.join("apps\\x\\1")).unwrap();
+        for d in ["current", "1"] { std::fs::write(root.join("apps\\x").join(d).join("x.exe"), "").unwrap(); }
+        let x = root.join("apps\\x\\1\\x.exe").to_string_lossy().into_owned();
+        assert_eq!(steady(&x), x);
+        for s in ["", "\\apps\\", "C:\\apps\\a", "C:\\apps\\a\\1\\", "shell:AppsFolder\\a!b", "D:\\应用\\apps\\微信\\1\\微信.exe"] { assert_eq!(steady(s), s); }
+        // 以前固定的旧路径读进来就换掉；更新后又固定过一次的，不留两份
+        let mut c = crate::config::Config::default();
+        c.pins = [at("0.15.1"), at("0.15.2"), old.clone()].map(|t| crate::config::Pin { name: "a".into(), target: t, ..Default::default() }).to_vec();
+        c.icons = vec![(at("0.15.1").to_lowercase(), "C:\\a.png".into()), ("#bell".into(), "b".into())];
+        c.settle();
+        assert_eq!(c.pins.iter().map(|p| p.target.clone()).collect::<Vec<_>>(), [at("current"), old]);
+        assert_eq!((c.image(&key), c.image("#bell")), (Some("C:\\a.png"), Some("b")));
+        // 先拆链接，免得删到链接指着的地方
+        std::fs::remove_dir(app.join("current")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn reveal_path_resolves_local_and_skips_uwp() {
         assert_eq!(reveal_path("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);

@@ -664,8 +664,11 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
 // ---------- 缓存 ----------
 
 /// 名称与图标的磁盘缓存；面板打开期间整块留在内存，关闭即释放
-pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool }
+pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool, /** 读的时候文件的 (修改时间, 大小) */ stamp: Stamp }
+type Stamp = Option<(std::time::SystemTime, u64)>;
 const MAGIC: &[u8; 4] = b"DGA6";
+/// 缓存文件最多多大（一千七百来个图标），超过的不读，重新建一份
+const CACHE_MAX: usize = 64 << 20;
 static SAVING: Mutex<()> = Mutex::new(());
 fn cache_file() -> std::path::PathBuf { dir().join("apps.cache") }
 
@@ -690,18 +693,36 @@ impl Cache {
             let (a, b) = c.take((n as usize).checked_mul(n as usize)?.checked_mul(4)?)?;
             map.insert(k, (n, a, b));
         }
-        Some((v, Cache { blob, map, old: false }))
+        Some((v, Cache { blob, map, old: false, stamp: None }))
     }
     pub fn load(tile: bool) -> Option<(Vec<Item>, Cache)> {
-        let f = cache_file();
-        let mut r = Self::parse(std::fs::read(&f).ok()?, tile)?;
-        // 每隔几天在后台重取一遍，跟上应用更新后的新图标
-        r.1.old = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 3 * 86400);
+        Self::load_at(&cache_file(), tile, CACHE_MAX)
+    }
+    fn load_at(f: &std::path::Path, tile: bool, max: usize) -> Option<(Vec<Item>, Cache)> {
+        // 先记时间再读：中途被换掉的话，下次对不上只是重读一遍
+        let stamp = Self::stamp_at(f);
+        let mut r = Self::parse(crate::update::read_in(f, max).ok()?, tile)?;
+        (r.1.old, r.1.stamp) = (Self::aged(stamp), stamp);
         Some(r)
     }
+    fn stamp_at(f: &std::path::Path) -> Stamp { std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok() }
+    /// 每隔几天在后台重取一遍，跟上应用更新后的新图标
+    fn aged(s: Stamp) -> bool { s.and_then(|s| s.0.elapsed().ok()).is_some_and(|d| d.as_secs() > 3 * 86400) }
+    /// 磁盘上的还够新，不用在后台重取。只看文件信息和开头几个字节
+    pub fn fresh(tile: bool) -> bool { Self::fresh_at(&cache_file(), tile, CACHE_MAX) }
+    fn fresh_at(f: &std::path::Path, tile: bool, max: usize) -> bool {
+        use std::io::Read;
+        let (s, mut b) = (Self::stamp_at(f), [0; 5]);
+        s.is_some_and(|s| s.1 <= max as u64) && !Self::aged(s) && std::fs::File::open(f).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[..4] == MAGIC && b[4] == tile as u8
+    }
+    /// 磁盘上的还是读进来的这一份
+    pub fn same(&self) -> bool { self.same_at(&cache_file()) }
+    fn same_at(&self, f: &std::path::Path) -> bool { self.stamp.is_some() && self.stamp == Self::stamp_at(f) }
     pub fn get(&self, k: &str) -> Option<(u32, &[u8])> { self.map.get(k).map(|&(n, a, b)| (n, &self.blob[a..b])) }
 
-    fn pack(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> {
+    fn pack(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> { Self::pack_in(tile, items, old, fresh, CACHE_MAX) }
+    /// 放不下的图标不写：写超了下次整份都不能用
+    fn pack_in(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> Vec<u8> {
         let mut o = MAGIC.to_vec();
         o.push(tile as u8);
         o.extend((items.len() as u32).to_le_bytes());
@@ -711,7 +732,7 @@ impl Cache {
             // 没取到的不写入，下次打开再试
             Some(None) => None,
             None => old.and_then(|c| c.get(&i.target)).map(|(n, p)| (&i.target[..], n, p)),
-        }).collect();
+        }).scan(o.len() + 4, |at, x| { *at += 8 + x.0.len() + x.2.len(); (*at <= max).then_some(x) }).collect();
         o.extend((v.len() as u32).to_le_bytes());
         for (k, n, p) in v { put(&mut o, k.as_bytes()); o.extend(n.to_le_bytes()); o.extend(p); }
         o
@@ -1602,6 +1623,17 @@ impl App {
         let all = self.apps_all();
         choices(&all, q, &self.cfg, &self.used).first().map(|k| all[*k].target.clone())
     }
+    /// 换了分类、开合文件夹：下面的内容整块淡入。返回进度，小于 1 时画完要 unlayer
+    fn page_in(&self, g: &Gfx, p: &Popup, id: &str, view: R) -> f32 {
+        p.turn(g, &format!("{}/{id}/{}", self.view(), p.folder.as_deref().filter(|_| self.apps_folder_active(p)).unwrap_or("")), view)
+    }
+    /// 展开的文件夹：打开时从小一点长到原大
+    fn folder_in(&self, g: &Gfx, area: R, k: f32, f: impl FnOnce() -> f32) -> f32 {
+        let mut max = 0.0;
+        g.zoom((area.x + area.w / 2.0, area.y + area.h / 2.0), 0.94 + 0.06 * ((k - 0.35) / 0.65).clamp(0.0, 1.0), || max = f());
+        if k < 1.0 { g.unlayer(); }
+        max
+    }
     /// 给分组勾选应用：点一下放进去，再点一下移出来，各种面板样式共用
     fn apps_pick(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, name: &str) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
@@ -1626,6 +1658,7 @@ impl App {
         if ids.is_empty() { g.text(if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
         let cols = (iw / 104.0).floor().max(1.0) as usize;
         let (cw, ch) = (iw / cols as f32, 94.0);
+        let turn = self.page_in(g, p, "pick", R::new(M, top, w, bot - top));
         g.clip(Some(R::new(M, top, w, bot - top)));
         for (i, k) in ids.iter().enumerate() {
             let r = R::new(x0 + (i % cols) as f32 * cw, top - p.scroll + (i / cols) as f32 * ch, cw, ch);
@@ -1646,6 +1679,7 @@ impl App {
             }
         }
         g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         let max = (ids.len().div_ceil(cols) as f32 * ch - (bot - top)).max(0.0);
         scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
@@ -1691,9 +1725,11 @@ impl App {
         let (top, bot) = (M + 68.0, foot.y - 4.0);
         geo.viewport = R::new(M, top, w, (bot - top).max(0.0));
         let all = self.apps_all();
+        let area = R::new(M, top, w, (bot - top).max(0.0));
+        let turn = self.page_in(g, p, &p.tab.to_string(), area);
         if self.apps_folder_active(p) {
             if let Some(fname) = p.folder.as_deref() {
-                let fmax = self.draw_folder_overlay(g, p, hits, geo, &all, R::new(M, top, w, (bot - top).max(0.0)), fname);
+                let fmax = self.folder_in(g, area, turn, || self.draw_folder_overlay(g, p, hits, geo, &all, area, fname));
                 return (w, h, fmax);
             }
         }
@@ -1826,6 +1862,7 @@ impl App {
         }
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         let max = (y + p.scroll - bot).max(0.0);
         scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
@@ -1861,6 +1898,12 @@ impl App {
             R::new(M + 14.0, (M + 16.0 + cats.len() as f32 * lh).min(last), side - 22.0, lh - 4.0)
         };
         self.group_add(g, p, hits, geo, add_r, (M, foot.y), add_r.w, add_r.x, true);
+        // 选中的那一格底色滑过去
+        if query(p).is_empty() && !g.dry.get() && !cats.is_empty() {
+            let y = p.go.at("#side", M + 14.0 + sel as f32 * lh);
+            let r = R::new(M + 10.0, y, side - 14.0, lh - 2.0);
+            if y + r.h <= last && !(own.contains(&sel) && renaming(p) == Some(cats[sel].0.as_str())) { g.fill(r, 9.0, g.accent); }
+        }
         for (i, c) in cats.iter().enumerate() {
             let r = R::new(M + 10.0, M + 14.0 + i as f32 * lh, side - 14.0, lh - 2.0);
             if r.y + r.h > last { break; }
@@ -1876,7 +1919,7 @@ impl App {
             let on = i == sel && query(p).is_empty();
             let row_hot = !dragging && r.has(mx, my);
             let show_btns = is_own && (row_hot || (on && !dragging));
-            if on { g.fill(r, 9.0, g.accent); } else if row_hot { g.fill(r, 9.0, g.hover()); }
+            if !on && row_hot { g.fill(r, 9.0, g.hover()); }
             let q = R::new(r.x + 8.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
             g.fill(q, 6.0, rgba(c.2, 1.0));
             g.glyph(c.1, q, 12.0, rgba(0xFFFFFF, 1.0));
@@ -1932,7 +1975,9 @@ impl App {
             _ => None,
         });
         let is_all_cat = query(p).is_empty() && all_cat == Some(sel);
-        g.clip(Some(R::new(M + side + 4.0, top, w - side - 4.0, bot - top)));
+        let view = R::new(M + side + 4.0, top, w - side - 4.0, bot - top);
+        let turn = self.page_in(g, p, &sel.to_string(), view);
+        g.clip(Some(view));
         if let Some(gn) = &active_name {
             if !g.dry.get() {
                 geo.groups.push(GroupSecGeo { group_idx: sel - own.start, name: gn.clone(), header: R::default(), body: R::new(x0, top, iw, (bot - top).max(0.0)), count: ids.len(), fold: false, sidebar: false, grid: false });
@@ -1961,6 +2006,7 @@ impl App {
         self.seek_rows(g, p, hits, geo, (x0, iw), &mut y, (top, bot));
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         let max = (y + p.scroll - bot).max(0.0);
         scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
@@ -1993,10 +2039,11 @@ impl App {
         self.app_switch(g, p, hits, geo, R::new(s.x + s.w + 8.0, y0, 34.0, 34.0));
 
         g.fill(t, 15.0, g.track());
+        if query(p).is_empty() && !g.dry.get() { g.knob(R::new(p.go.at("#tab", t.x + c.apps_tab as f32 * tw / 5.0), t.y, tw / 5.0, 30.0).inset(2.0)); }
         for (i, n) in TABS.map(tr).into_iter().enumerate() {
             let r = R::new(t.x + i as f32 * tw / 5.0, t.y, tw / 5.0, 30.0);
             let on = query(p).is_empty() && c.apps_tab == i as u8;
-            if on { g.knob(r.inset(2.0)); } else if r.has(mx, my) { g.fill(r.inset(2.0), 13.0, g.hover()); }
+            if !on && r.has(mx, my) { g.fill(r.inset(2.0), 13.0, g.hover()); }
             g.text(n, r, 12.5, on, Al::C, if on { g.on_knob() } else { g.fg() });
             hits.push((r, Act::AppsTab(i as u8)));
         }
@@ -2006,9 +2053,11 @@ impl App {
         geo.viewport = R::new(M, top, w, vh.max(0.0));
         let all = self.apps_all();
         let own = c.apps_tab == 4 && query(p).is_empty();
+        let area = R::new(M, top, w, vh.max(0.0));
+        let turn = self.page_in(g, p, &c.apps_tab.to_string(), area);
         if self.apps_folder_active(p) {
             if let Some(fname) = p.folder.as_deref() {
-                let fmax = self.draw_folder_overlay(g, p, hits, geo, &all, R::new(M, top, w, vh.max(0.0)), fname);
+                let fmax = self.folder_in(g, area, turn, || self.draw_folder_overlay(g, p, hits, geo, &all, area, fname));
                 return (w, h, fmax);
             }
         }
@@ -2063,7 +2112,12 @@ impl App {
                     y += 30.0;
                 }
                 let by = y;
-                if !fold {
+                // 折叠、展开分组：高度慢慢变，下面的跟着挪
+                let rows_h = ids.len().div_ceil(cols) as f32 * ch + if own && ids.is_empty() { 34.0 } else { 0.0 };
+                let tall = if own { p.go.at(&format!("fold {title}"), if fold { 0.0 } else { rows_h }) } else { rows_h };
+                let part = own && tall != if fold { 0.0 } else { rows_h };
+                if part { g.clip(Some(R::new(M, by, w, tall))); }
+                if !fold || part {
                     if own && ids.is_empty() { g.text(t!("group.empty"), R::new(x0 + 6.0, y, gw - 12.0, 30.0), 12.0, false, Al::L, g.fg2()); y += 34.0; }
                     for (i, a) in ids.iter().map(|i| &all[*i]).enumerate() {
                         let r = R::new(x0 + (i % cols) as f32 * cw, y + (i / cols) as f32 * ch, cw, ch);
@@ -2082,6 +2136,7 @@ impl App {
                     }
                     y += ids.len().div_ceil(cols) as f32 * ch;
                 }
+                if part { g.clip(None); y = by + tall; }
                 if own && !g.dry.get() {
                     geo.groups.push(GroupSecGeo { group_idx: k, name: title.clone(), header: hr, body: R::new(x0, by, gw, (y - by).max(0.0)), count: ids.len(), fold, sidebar: false, grid: false });
                 }
@@ -2098,6 +2153,7 @@ impl App {
         }
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         let max = (y + p.scroll - top - vh).max(0.0);
         if strip {
             let lh = ((vh - 8.0) / jump.len() as f32).min(17.0);
@@ -2125,6 +2181,13 @@ impl Rail {
         let h = (vh * vh / (vh + self.max) - 6.0).max(28.0).min(vh);
         R::new(self.x, self.top + (vh - 6.0 - h).max(0.0) * (self.at / self.max).clamp(0.0, 1.0), 4.0, h)
     }
+    /// 画滑块：平时是 c 的颜色，鼠标移上来或拖着时变粗变深
+    pub fn draw(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, c: C) {
+        let (t, hot) = (self.thumb(), p.grip.is_some() || p.apps_drag.is_none() && self.zone().has(p.mouse.0, p.mouse.1));
+        if hot { g.fill(R::new(t.x - 1.0, t.y, 6.0, t.h), 3.0, g.fg()); } else { g.fill(t, 2.0, c); }
+        // 登记一下：鼠标移上来时重画，点在这里也不会点到下面的东西
+        hits.push((self.zone(), Act::None));
+    }
     /// 按得到的范围，比看见的宽
     pub fn zone(&self) -> R { R::new(self.x - 5.0, self.top, 14.0, self.bot - self.top) }
     /// 在 y 处按下：抓住滑块的哪里；按在滑块外面时抓正中，滑块会直接过来
@@ -2138,10 +2201,7 @@ impl Rail {
 }
 fn scrollbar(g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, r: Rail) {
     if r.max <= 0.0 { return; }
-    let (t, hot) = (r.thumb(), p.grip.is_some() || p.apps_drag.is_none() && r.zone().has(p.mouse.0, p.mouse.1));
-    if hot { g.fill(R::new(t.x - 1.0, t.y, 6.0, t.h), 3.0, g.fg()); } else { g.fill(t, 2.0, g.fg2()); }
-    // 登记一下：鼠标移上来时重画，点在这里也不会点到下面的应用
-    hits.push((r.zone(), Act::None));
+    r.draw(g, p, hits, g.fg2());
     geo.rail = Some(r);
 }
 
@@ -2313,6 +2373,20 @@ mod tests {
         assert!(Cache::parse(b.clone(), false).is_none());
         assert!(Cache::parse(b[..b.len() - 1].to_vec(), true).is_none());
         assert!(Cache::parse(vec![], true).is_none());
+        // 限了大小：放得下几个写几个，写出来的一定读得回来
+        let one = Cache::pack(true, &v[..1], None, &fresh);
+        for max in [one.len(), b.len() - 1, b.len()] { let z = Cache::pack_in(true, &v, None, &fresh, max); assert!(Cache::parse(z.clone(), true).unwrap().0 == v && (z.len() <= max || max == one.len()), "{max}"); }
+        // 磁盘上的：太大的不读；换过内容或样式就不是同一份
+        let f = std::env::temp_dir().join(format!("deskglaze-cache-{}", std::process::id()));
+        std::fs::write(&f, &b).unwrap();
+        assert!(Cache::load_at(&f, true, b.len() - 1).is_none() && !Cache::fresh_at(&f, true, b.len() - 1));
+        assert!(Cache::fresh_at(&f, true, b.len()) && !Cache::fresh_at(&f, false, b.len()));
+        let d = Cache::load_at(&f, true, b.len()).unwrap().1;
+        assert!(d.same_at(&f) && !d.old && !c.same_at(&f));
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(4 * 86400)).unwrap();
+        assert!(!d.same_at(&f) && !Cache::fresh_at(&f, true, b.len()) && Cache::load_at(&f, true, b.len()).unwrap().1.old);
+        std::fs::remove_file(&f).unwrap();
+        assert!(!d.same_at(&f) && !Cache::fresh_at(&f, true, b.len()));
     }
 
     #[test]
